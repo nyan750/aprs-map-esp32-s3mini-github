@@ -3122,12 +3122,18 @@ static bool repairErased = false;   // repairMovedObjects() restored a rect
 
 static void drawHomeMarker() {
   int px, py;
-  // home marker: red cross with a black underlay
+  // Home marker = a small handmade house icon at the configured
+  // home position (black house, white outline and door). Called
+  // from the common redraw path, so it appears on every screen.
   if (geoToPx(homeLat, homeLon, px, py) && py >= BAR_H) {
-    G->drawLine(px - 6, py, px + 6, py, TFT_BLACK);
-    G->drawLine(px, py - 6, px, py + 6, TFT_BLACK);
-    G->drawLine(px - 5, py, px + 5, py, TFT_RED);
-    G->drawLine(px, py - 5, px, py + 5, TFT_RED);
+    // white underlay, grown 1 px, as the outline
+    G->fillTriangle(px - 8, py - 1, px + 8, py - 1, px, py - 10, TFT_WHITE);
+    G->fillRect(px - 6, py - 2, 13, 10, TFT_WHITE);
+    // black house: roof + walls
+    G->fillTriangle(px - 7, py - 2, px + 7, py - 2, px, py - 9, TFT_BLACK);
+    G->fillRect(px - 5, py - 2, 11, 8, TFT_BLACK);
+    // door
+    G->fillRect(px - 1, py + 1, 3, 5, TFT_WHITE);
   }
 }
 
@@ -5217,10 +5223,16 @@ static void btnCycleObject(int dir) {
   btnFocusObject(listIdx[next], false);
 }
 
-static void btnZoomHome() {
-  // JC543 v19 port: C long - back to the initial scale (the boot
-  // zoom, defaultZoomLevel()); centre and selection are kept.
+static void btnViewReset() {
+  // C long - back to the boot view: initial scale
+  // (defaultZoomLevel), selection cleared, centre on the map
+  // centre; a detail or LIST that is open is closed by the
+  // state reset below.
+  selected = -1; selAcFlight[0] = 0; selShipMmsi = 0; detailIsAc = false;
+  detailOpen = false; listOpen = false;
   zoomLevel = defaultZoomLevel();
+  centerLat = (MAP_LIST[0].north + MAP_LIST[0].south) / 2;
+  centerLon = (MAP_LIST[0].east + MAP_LIST[0].west) / 2;
   clampCenter();
   mapDirty = true;
   fullRedraw = true;
@@ -5260,14 +5272,15 @@ static void btnAction(int i, bool isLong) {
     return;
   }
   if (detailOpen) {
-    // JC543 v18 port: a short press closes the detail, nothing
-    // else (user spec); long presses do nothing here.
+    // A short press closes the detail, nothing else (user
+    // spec); C long resets the whole view.
     if (!isLong) { detailOpen = false; fullRedraw = true; }
+    else if (i == 2) btnViewReset();
     return;
   }
   if (i == 0) { if (isLong) btnZoom(-1); else btnTabPress(1); }              // A: FLIGHT
   else if (i == 1) { if (isLong) btnZoom(1); else btnTabPress(2); }          // B: AIS
-  else if (i == 2) { if (isLong) btnZoomHome(); else btnTabPress(0); }  // C: APRS / long = zoom home (JC543 v19)
+  else if (i == 2) { if (isLong) btnViewReset(); else btnTabPress(0); }  // C: APRS / long = initial view reset
   else if (i == 3) { if (isLong) btnDetailToggle(); else btnCycleObject(1); }  // D: long = detail of the selection (JC543 v18)
 }
 
@@ -5414,15 +5427,15 @@ void setup() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setCursor(10, 10);
 #if defined(LCD35S)
-  tft.print("APRS Map Viewer S3 v45s");
+  tft.print("APRS Map Viewer S3 v47s");
 #elif defined(LCD35) && defined(BUTTON_UI)
-  tft.print("APRS Map Viewer S3 v43");
+  tft.print("APRS Map Viewer S3 v45");
 #elif defined(LCD35)
-  tft.print("APRS Map Viewer S3 v42t");
+  tft.print("APRS Map Viewer S3 v43t");
 #elif defined(BUTTON_UI)
-  tft.print("APRS Map Viewer S3 v31b");
+  tft.print("APRS Map Viewer S3 v33b");
 #else
-  tft.print("APRS Map Viewer S3 v29");
+  tft.print("APRS Map Viewer S3 v30");
 #endif
   // v77 diagnostic: show WHY the previous boot ended, on the splash
   // itself and on serial. The user saw occasional reboots on station

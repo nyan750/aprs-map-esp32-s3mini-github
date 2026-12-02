@@ -29,6 +29,7 @@
 #include "lgfx/utility/lgfx_miniz.h"   // tinfl inflate, already linked via LovyanGFX
 #include <esp_system.h>
 #include "LGFX_S3.h"   // ESP32-S3 Super Mini + 2.8" ILI9341-class module
+#include "symbols.h"   // ICON PORT (from JC543 v23-v28): APRS standard symbol glyphs, 16x16, standard 565
 #include "config.h"
 #include "maps_data.h"   // embedded 4-bit grayscale maps (no SD card needed)
 
@@ -402,7 +403,7 @@ static void freeMapChunk() {
 // S3 v30: screen geometry. The 2.8" builds are 320x240 landscape;
 // the 3.5" ILI9488 build (LCD35) is 480x320. All screen-relative
 // drawing goes through SCR_W / SCR_H; the stored map stays 640x480.
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
 #define SCR_W 480
 #define SCR_H 320
 #else
@@ -415,7 +416,7 @@ static void freeMapChunk() {
 // pale mid-tones pink on this module; LCD35 diag v2-v7), so the
 // LCD35 build keeps STANDARD 565 internally and pushMap565
 // converts map pixels to RGB888 at push time instead.
-#ifndef LCD35
+#if !defined(LCD35) && !defined(LCD35S)
 #define PANEL_PUSH_SWAP 1
 #endif
 static inline uint16_t panelPack565(uint16_t v) {
@@ -425,7 +426,7 @@ static inline uint16_t panelPack565(uint16_t v) {
   return v;
 #endif
 }
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
 #define MAP_CHUNK_ROWS 40    // 480 x 40 x 2 = 38,400 B - same bytes as 320 x 60
 #else
 #define MAP_CHUNK_ROWS 60
@@ -2198,7 +2199,7 @@ static void computeView() {
   // toggle is retired).
   // S3 v9 (= 028 v186N): SIX steps (user request): x2.5 and
   // x3.0 added.
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
   // S3 v30: on 480x320 the whole 640x480 map fits at x2/3.
   // S3 v35: the fit step is x0.75 (cover) instead - at x2/3 the
   // 4:3 map on the 3:2 screen left ~27 px black bands on both
@@ -2298,7 +2299,7 @@ static uint16_t* emitTarget = nullptr;
 // conversion stages through a small dedicated buffer, pushed in
 // <=8-row slices; if it cannot be allocated, fall back to the 565
 // push (wrong colours, still a map).
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
 static uint8_t* mapStage888 = nullptr;
 static void pushMap565(int x, int y, int w, int h, const uint16_t* src) {
   if (!mapStage888)
@@ -3081,10 +3082,27 @@ static int16_t snapLabelW[MAX_STATIONS];   // label width as drawn (ghost fix)
 static bool snapUsed[MAX_STATIONS] = {};
 static int snapSelected = -2;
 static char snapCall[MAX_STATIONS][20] = {};   // callsign as drawn (v78)
+static char snapSymT[MAX_STATIONS] = {};   // ICON PORT: symbol table as drawn
+static char snapSymC[MAX_STATIONS] = {};   // ICON PORT: symbol code as drawn
 // v184N: the trail as drawn (erase box + change detection)
 static uint8_t snapTrailCntD[MAX_STATIONS] = {};   // in-window points drawn (0 = no trail)
 static uint32_t snapTrailOldest[MAX_STATIONS] = {};
 static uint32_t snapTrailNewest[MAX_STATIONS] = {};
+// JC543 v12/v17/v20 screen spec, ported to the button builds
+// (2026-12-01): selected object = RED, APRS moving stations =
+// CYAN, detail/LIST panels on pure black. The touch builds keep
+// the settled scheme (selected yellow, moving red, dark-slate
+// panels).
+#ifdef BUTTON_UI
+#define COL_SELECTED TFT_RED
+#define COL_MOVING   TFT_CYAN
+#define COL_UI_BG    0x0000
+#else
+#define COL_SELECTED TFT_YELLOW
+#define COL_MOVING   TFT_RED
+#define COL_UI_BG    0x1082
+#endif
+
 static bool snapMoving[MAX_STATIONS] = {};         // drawn as a moving (red triangle) station
 static int16_t snapTrailBox[MAX_STATIONS][4] = {}; // drawn trail bbox x0,y0,x1,y1
 
@@ -3113,13 +3131,35 @@ static void drawHomeMarker() {
   }
 }
 
+// ICON PORT: APRS standard symbol glyph for a station (16x16,
+// symbols.h). Primary table for '\\', alternate for '/' and
+// for overlay tables (the overlay character is not drawn).
+// nullptr when the code is outside '!'..'~' - the caller
+// falls back to the plain circle/triangle marker.
+static const uint16_t* aprsSymbolGlyph(char table, char code) {
+  if (code < '!' || code > '~') return nullptr;
+  return (table == '\\') ? APRS_SYM_PRIMARY[code - '!'] : APRS_SYM_ALT[code - '!'];
+}
+
+// Drawn pixel by pixel with STANDARD 565 colours through
+// drawPixel (LGFX converts for each panel family itself -
+// the raw pushImage packing differs per panel in this
+// project, the map being the special case, not the markers).
+static void drawSymbolIcon(int px, int py, const uint16_t* glyph) {
+  for (int y = 0; y < APRS_SYM_H; y++)
+    for (int x = 0; x < APRS_SYM_W; x++) {
+      uint16_t c = glyph[y * APRS_SYM_W + x];
+      if (c != APRS_SYM_TRANSP) G->drawPixel(px - 8 + x, py - 8 + y, c);
+    }
+}
+
 static void drawStations() {
   int px, py;
   uint32_t nowMs = millis();
   for (int i = 0; i < MAX_STATIONS; i++) {
     if (!stations[i].used) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }
     if (!geoToPx(stations[i].lat, stations[i].lon, px, py)) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }
-    if (py < BAR_H + 4) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }
+    if (py < BAR_H + 9) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }   // ICON PORT: icon + frame must not paint over the bar
     if (px < 0 || px >= SCR_W) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }   // label would float marker-less
     bool sel = (i == selected);
     // v184N: a station with a live track (>= 2 points, >= 100 m of
@@ -3135,18 +3175,21 @@ static void drawStations() {
     if (skipUnchanged && snapUsed[i] && px == snapPx[i] && py == snapPy[i] &&
         sel == (snapSelected == i) && !strcmp(snapCall[i], stations[i].call) &&
         snapMoving[i] == moving && snapTrailCntD[i] == (moving ? tCnt : 0) &&
-        snapTrailOldest[i] == tOld && snapTrailNewest[i] == tNew)
+        snapTrailOldest[i] == tOld && snapTrailNewest[i] == tNew &&
+        snapSymT[i] == stations[i].symTable && snapSymC[i] == stations[i].symCode)
       continue;
     snapUsed[i] = true; snapPx[i] = px; snapPy[i] = py;
-    snapLabelW[i] = (int16_t)((int)strlen(stations[i].call) * 6 + 16);
+    snapLabelW[i] = (int16_t)((int)strlen(stations[i].call) * 6 + 19);   // ICON PORT: label starts at px+10 (icon is 16 wide)
     strncpy(snapCall[i], stations[i].call, sizeof(snapCall[i]) - 1);
     snapCall[i][sizeof(snapCall[i]) - 1] = 0;
     snapMoving[i] = moving;
+    snapSymT[i] = stations[i].symTable;
+    snapSymC[i] = stations[i].symCode;
     snapTrailCntD[i] = moving ? (uint8_t)tCnt : 0;
     snapTrailOldest[i] = tOld; snapTrailNewest[i] = tNew;
-    uint16_t dot = sel ? TFT_YELLOW : (moving ? TFT_RED : TFT_ORANGE);
+    uint16_t dot = sel ? COL_SELECTED : (moving ? COL_MOVING : TFT_ORANGE);
     if (moving) {
-      // the last 10 minutes of track as a red polyline under the marker
+      // the last 10 minutes of track as a polyline under the marker
       int bx0 = 32000, by0 = 32000, bx1 = -32000, by1 = -32000;
       int pvx = 0, pvy = 0; bool havePrev = false;
       Trail* tr = trailOf(i, false);
@@ -3154,21 +3197,31 @@ static void drawStations() {
         if (nowMs - tr->pts[k].ms > TRAIL_WINDOW_MS) continue;
         int qx, qy;
         if (!geoToPx(tr->pts[k].lat, tr->pts[k].lon, qx, qy)) { havePrev = false; continue; }
-        if (havePrev) G->drawLine(pvx, pvy, qx, qy, TFT_RED);
+        if (havePrev) G->drawLine(pvx, pvy, qx, qy, COL_MOVING);
         pvx = qx; pvy = qy; havePrev = true;
         if (qx < bx0) bx0 = qx; if (qx > bx1) bx1 = qx;
         if (qy < by0) by0 = qy; if (qy > by1) by1 = qy;
       }
       if (havePrev && (pvx != px || pvy != py)) {
-        G->drawLine(pvx, pvy, px, py, TFT_RED);
+        G->drawLine(pvx, pvy, px, py, COL_MOVING);
         if (px < bx0) bx0 = px; if (px > bx1) bx1 = px;
         if (py < by0) by0 = py; if (py > by1) by1 = py;
       }
       if (bx0 > bx1) { bx0 = px - 2; bx1 = px + 2; by0 = py - 2; by1 = py + 2; }
       snapTrailBox[i][0] = (int16_t)bx0; snapTrailBox[i][1] = (int16_t)by0;
       snapTrailBox[i][2] = (int16_t)bx1; snapTrailBox[i][3] = (int16_t)by1;
-      // AIS-style triangle pointing along the course (same geometry
-      // as the underway ships)
+      // (trail only - the marker itself is drawn below)
+    }
+    const uint16_t* glyph = aprsSymbolGlyph(stations[i].symTable, stations[i].symCode);
+    if (glyph) {
+      // ICON PORT: APRS standard symbol icon (16x16, symbols.h)
+      // instead of the circle/triangle. Selection is a frame in
+      // the build's selected colour (the label also takes it).
+      drawSymbolIcon(px, py, glyph);
+      if (sel) G->drawRect(px - 9, py - 9, 18, 18, COL_SELECTED);
+    } else if (moving) {
+      // fallback (no valid symbol code): AIS-style triangle
+      // pointing along the course (same geometry as the ships)
       int brg = trailBearing(i, nowMs);
       if (brg < 0) brg = stations[i].course >= 0 ? stations[i].course : 0;
       float r = brg * (float)DEG_TO_RAD;
@@ -3192,11 +3245,11 @@ static void drawStations() {
     // label with a full black halo so it reads on any map colour
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
-    G->setCursor(px + 6, py - 5); G->print(stations[i].call);
-    G->setCursor(px + 8, py - 5); G->print(stations[i].call);
-    G->setCursor(px + 7, py - 6); G->print(stations[i].call);
-    G->setCursor(px + 7, py - 4); G->print(stations[i].call);
-    G->setCursor(px + 7, py - 5);
+    G->setCursor(px + 9, py - 5); G->print(stations[i].call);
+    G->setCursor(px + 11, py - 5); G->print(stations[i].call);
+    G->setCursor(px + 10, py - 6); G->print(stations[i].call);
+    G->setCursor(px + 10, py - 4); G->print(stations[i].call);
+    G->setCursor(px + 10, py - 5);
     G->setTextColor(dot);
     G->print(stations[i].call);
   }
@@ -3361,7 +3414,7 @@ static void drawAircraft() {
     strncpy(snapAcFlight[i], aircraft[i].flight, sizeof(snapAcFlight[i]) - 1);
     snapAcFlight[i][sizeof(snapAcFlight[i]) - 1] = 0;
     snapAcTrack[i] = aircraft[i].track;
-    uint16_t col = sel ? TFT_YELLOW : TFT_GREEN;   // S3 v13: bright green (user trial; v10-v12 white)
+    uint16_t col = sel ? COL_SELECTED : TFT_GREEN;   // S3 v13: bright green (user trial; v10-v12 white)
     // S3 v20: history trail behind the aircraft, drawn length
     // capped at ~56 px (about 1 cm); the current position is the
     // final point, stored points are walked newest -> oldest.
@@ -3452,7 +3505,7 @@ static void drawShips() {
     snapShipUnder[i] = underway;
     strncpy(snapShipName[i], label, sizeof(snapShipName[i]) - 1);
     snapShipName[i][sizeof(snapShipName[i]) - 1] = 0;
-    uint16_t col = sel ? TFT_YELLOW : TFT_CYAN;   // S3 v10: cyan (user trial; was APRS orange)
+    uint16_t col = sel ? COL_SELECTED : TFT_CYAN;   // S3 v10: cyan (user trial; was APRS orange)
     if (underway) {
       // triangle pointing along the course over ground
       float r = ships[i].cog * (float)DEG_TO_RAD;
@@ -3571,16 +3624,16 @@ static void drawAcDetail() {
   if (idx < 0) { detailOpen = false; detailIsAc = false; return; }
   const Aircraft& a = aircraft[idx];
   const RouteInfo* r = findRoute(a.flight);
-  G->fillRoundRect(8, 30, SCR_W - 16, 190, 6, 0x1082);   // dark slate
+  G->fillRoundRect(8, 30, SCR_W - 16, 190, 6, COL_UI_BG);   // dark slate
   G->drawRoundRect(8, 30, SCR_W - 16, 190, 6, TFT_WHITE);
-  G->setTextColor(TFT_RED, 0x1082);
+  G->setTextColor(TFT_RED, COL_UI_BG);
   G->setFont(&fonts::Font2);
   G->setCursor(SCR_W - 32, 34); G->print("X");
-  G->setTextColor(TFT_GREEN, 0x1082);   // S3 v13: match the marker colour
+  G->setTextColor(TFT_GREEN, COL_UI_BG);   // S3 v13: match the marker colour
   G->setCursor(16, 34);
   G->print(a.flight);
   G->setFont(&fonts::Font0);
-  G->setTextColor(TFT_WHITE, 0x1082);
+  G->setTextColor(TFT_WHITE, COL_UI_BG);
   int y = 58;
   char buf[96];
   if (r && r->airline[0]) { G->setCursor(16, y); G->print(r->airline); y += 14; }
@@ -3610,12 +3663,12 @@ static void drawAcDetail() {
 static void drawShipDetail() {
   Ship* s = selShipMmsi ? findShip(selShipMmsi, false) : nullptr;
   if (!s || !s->hasPos) { detailOpen = false; return; }
-  G->fillRoundRect(8, 30, SCR_W - 16, 190, 6, 0x1082);   // dark slate
+  G->fillRoundRect(8, 30, SCR_W - 16, 190, 6, COL_UI_BG);   // dark slate
   G->drawRoundRect(8, 30, SCR_W - 16, 190, 6, TFT_WHITE);
-  G->setTextColor(TFT_RED, 0x1082);
+  G->setTextColor(TFT_RED, COL_UI_BG);
   G->setFont(&fonts::Font2);
   G->setCursor(SCR_W - 32, 34); G->print("X");
-  G->setTextColor(TFT_CYAN, 0x1082);   // S3 v10: match the marker colour
+  G->setTextColor(TFT_CYAN, COL_UI_BG);   // S3 v10: match the marker colour
   G->setCursor(16, 34);
   char title[28];
   if (s->name[0]) strncpy(title, s->name, sizeof(title) - 1);
@@ -3623,7 +3676,7 @@ static void drawShipDetail() {
   title[sizeof(title) - 1] = 0;
   G->print(title);
   G->setFont(&fonts::Font0);
-  G->setTextColor(TFT_WHITE, 0x1082);
+  G->setTextColor(TFT_WHITE, COL_UI_BG);
   int y = 58;
   char buf[96];
   snprintf(buf, sizeof(buf), "MMSI %lu", (unsigned long)s->mmsi);
@@ -3657,16 +3710,16 @@ static void drawDetail() {
   if (detailIsAc) { drawAcDetail(); return; }
   if (selected < 0 || !stations[selected].used) { detailOpen = false; return; }
   const Station& s = stations[selected];
-  G->fillRoundRect(8, 30, SCR_W - 16, 190, 6, 0x1082);   // dark slate
+  G->fillRoundRect(8, 30, SCR_W - 16, 190, 6, COL_UI_BG);   // dark slate
   G->drawRoundRect(8, 30, SCR_W - 16, 190, 6, TFT_WHITE);
-  G->setTextColor(TFT_RED, 0x1082);
+  G->setTextColor(TFT_RED, COL_UI_BG);
   G->setFont(&fonts::Font2);
   G->setCursor(SCR_W - 32, 34); G->print("X");
-  G->setTextColor(TFT_YELLOW, 0x1082);
+  G->setTextColor(COL_SELECTED, COL_UI_BG);
   G->setCursor(16, 34);
   G->print(s.call);
   G->setFont(&fonts::Font0);
-  G->setTextColor(TFT_WHITE, 0x1082);
+  G->setTextColor(TFT_WHITE, COL_UI_BG);
   int y = 58;
   char buf[96];
   snprintf(buf, sizeof(buf), "LAT %.4f  LON %.4f", s.lat, s.lon);
@@ -3693,7 +3746,7 @@ static void drawDetail() {
     G->setCursor(16, y); G->print(buf); y += 12;
   }
   y += 4;
-  G->setTextColor(TFT_CYAN, 0x1082);
+  G->setTextColor(TFT_CYAN, COL_UI_BG);
   // comment, wrapped at ~48 chars, up to 5 lines
   const char* c = s.comment;
   while (*c && y < 210) {
@@ -3759,9 +3812,10 @@ static void repairMovedObjects() {
   for (int i = 0; i < MAX_STATIONS; i++) {
     if (!snapUsed[i]) continue;
     bool same = stations[i].used && geoToPx(stations[i].lat, stations[i].lon, px, py) &&
-                py >= BAR_H + 4 && px == snapPx[i] && py == snapPy[i] &&
+                py >= BAR_H + 9 && px == snapPx[i] && py == snapPy[i] &&
                 i != selected && i != snapSelected &&
-                !strcmp(snapCall[i], stations[i].call);   // v78: slot reused by another call
+                !strcmp(snapCall[i], stations[i].call) &&   // v78: slot reused by another call
+                snapSymT[i] == stations[i].symTable && snapSymC[i] == stations[i].symCode;   // ICON PORT: symbol as drawn
     // v184N: a drawn trail whose points changed (new point, expiry,
     // station gone) must be repainted even when the marker is same.
     bool trailStale = snapTrailCntD[i] >= 2 &&
@@ -3824,7 +3878,7 @@ static void repairMovedObjects() {
 
 static bool markerRepair = false;
 // ---- visible-object list (LIST button, both screens) ----------------
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
 #define LIST_ROWS 16
 #else
 #define LIST_ROWS 11
@@ -3875,17 +3929,17 @@ static void drawList() {
   int pages = max(1, (listCount + LIST_ROWS - 1) / LIST_ROWS);
   if (listPage >= pages) listPage = pages - 1;
   if (listPage < 0) listPage = 0;
-  G->fillRect(0, BAR_H, SCR_W, SCR_H - BAR_H, 0x1082);
+  G->fillRect(0, BAR_H, SCR_W, SCR_H - BAR_H, COL_UI_BG);
   G->setFont(&fonts::Font2);
-  G->setTextColor(TFT_YELLOW, 0x1082);
+  G->setTextColor(TFT_YELLOW, COL_UI_BG);
   G->setCursor(10, BAR_H + 3);
   G->print(screenMode == 0 ? "APRS LIST" : (screenMode == 1 ? "FLIGHT LIST" : "SHIP LIST"));
-  G->setTextColor(TFT_RED, 0x1082);
+  G->setTextColor(TFT_RED, COL_UI_BG);
   G->setCursor(SCR_W - 26, BAR_H + 3);
   G->print("X");
   G->setFont(&fonts::Font0);
   if (listCount == 0) {
-    G->setTextColor(TFT_WHITE, 0x1082);
+    G->setTextColor(TFT_WHITE, COL_UI_BG);
     const char* msg = screenMode == 0 ? "NO STATIONS VISIBLE"
                     : (screenMode == 1 ? "NO AIRCRAFT VISIBLE" : "NO SHIPS VISIBLE");
     G->setCursor((SCR_W - G->textWidth(msg)) / 2, SCR_H / 2);
@@ -3899,9 +3953,9 @@ static void drawList() {
 #ifdef BUTTON_UI
     bool cur = (start + r == listCursor);   // S3 v29b: cursor row
     if (cur) G->fillRect(6, y - 1, SCR_W - 12, LIST_ROWH - 1, TFT_NAVY);
-    G->setTextColor(cur ? TFT_YELLOW : TFT_WHITE, cur ? TFT_NAVY : (uint32_t)0x1082);
+    G->setTextColor(cur ? TFT_YELLOW : TFT_WHITE, cur ? TFT_NAVY : (uint32_t)COL_UI_BG);
 #else
-    G->setTextColor(TFT_WHITE, 0x1082);
+    G->setTextColor(TFT_WHITE, COL_UI_BG);
 #endif
     G->setCursor(10, y + 3);
     if (screenMode == 0) {
@@ -3927,7 +3981,7 @@ static void drawList() {
     G->drawLine(8, y + LIST_ROWH - 2, SCR_W - 8, y + LIST_ROWH - 2, TFT_NAVY);
   }
   // paging footer
-  G->setTextColor(TFT_WHITE, 0x1082);
+  G->setTextColor(TFT_WHITE, COL_UI_BG);
   if (listPage > 0) { G->setCursor(10, SCR_H - 14); G->print("< PREV"); }
   if (listPage < pages - 1) { G->setCursor(SCR_W - 52, SCR_H - 14); G->print("NEXT >"); }
   char pc[12];
@@ -3977,7 +4031,7 @@ static void redraw() {
       restoreMapRect(0, BAR_H, SCR_W - 1, SCR_H - 1);   // the list covered everything
       invalidateSnapshots();
     } else if (prevDetail && !detailOpen) {
-      restoreMapRect(7, 29, 312, 220);      // v78: only the panel's own rect
+      restoreMapRect(7, 29, SCR_W - 8, 220);   // v78: only the panel's own rect (480-wide fix 2026-12-01: was hardcoded 312 = the 320-wide panel, so on the 480 builds the panel's right part was never repainted and stayed as a black remnant after closing the detail)
       invalidateSnapshots();
     } else repairMovedObjects();
     if (markerRepair) {
@@ -4206,7 +4260,22 @@ static void upsert(Station& st) {
 // table is kept in NVS with real (NTP) timestamps; APRS-IS then keeps
 // it live as before. (aprs.fi's API cannot replace this: it only
 // answers per-callsign lookups, with no area search.)
-struct PersistStation {          // v41: slimmer record (104 B)
+struct PersistStation {          // ICON PORT: + symbol fields (108 B)
+  char call[16];
+  float lat, lon;
+  int16_t course, speedKt;
+  int32_t altFt;
+  uint8_t hasAlt;
+  char comment[40];
+  char via[24];
+  uint32_t lastUnix;
+  char symTable, symCode;   // ICON PORT: was missing - stations
+                            // restored at boot kept the default
+                            // symbol ('/',' '), so they stayed
+                            // circle markers until a fresh beacon
+                            // arrived (JC543 v25 fix).
+};
+struct PersistStationV2 {        // v41-2026-12 layout (104 B), for migration
   char call[16];
   float lat, lon;
   int16_t course, speedKt;
@@ -4251,6 +4320,8 @@ static void saveStations() {
     strncpy(p.via, stations[i].via, sizeof(p.via) - 1);
     p.lastUnix = stations[i].lastUnix ? stations[i].lastUnix
                                       : (uint32_t)t - (nowM - stations[i].lastMs) / 1000;
+    p.symTable = stations[i].symTable;
+    p.symCode = stations[i].symCode;
   }
   if (n > MAX_PERSIST) {   // keep the freshest ones (blob stays ~6 KB)
     for (int i = 0; i < MAX_PERSIST; i++) {
@@ -4302,17 +4373,47 @@ static void restoreStations() {
   if (pr.getBytesLength("t0") > 0) {
     int gotN = 0;
     const int CH = 8;
+    // ICON PORT: chunks saved before this port hold 104-byte
+    // records (PersistStationV2, no symbol). Detect them by the
+    // first chunk's length and convert; the symbol stays
+    // unknown (circle marker) until the station beacons again.
+    int cn0 = min(CH, n);
+    bool oldRec = pr.getBytesLength("t0") == (size_t)(cn0 * (int)sizeof(PersistStationV2)) &&
+                  sizeof(PersistStationV2) != sizeof(PersistStation);
+    PersistStationV2* buf2 = nullptr;
+    if (oldRec) buf2 = (PersistStationV2*)heap_caps_malloc(n * sizeof(PersistStationV2), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (oldRec && !buf2) { Serial.println("persist: no heap for v2 convert"); pr.end(); return; }
     for (int c = 0; c * CH < n; c++) {
       char key[4]; snprintf(key, sizeof(key), "t%d", c);
       int cn = min(CH, n - c * CH);
-      size_t got = pr.getBytes(key, buf + c * CH, cn * sizeof(PersistStation));
-      if (got != (size_t)(cn * sizeof(PersistStation))) {
-        Serial.printf("persist: chunk %d short read %u/%u\n", c, (unsigned)got,
-                      (unsigned)(cn * sizeof(PersistStation)));
+      size_t got;
+      if (oldRec) {
+        got = pr.getBytes(key, buf2 + c * CH, cn * sizeof(PersistStationV2));
+        if (got == (size_t)(cn * sizeof(PersistStationV2))) {
+          for (int k = 0; k < cn; k++) {
+            PersistStation& p = buf[c * CH + k];
+            const PersistStationV2& q = buf2[c * CH + k];
+            memset(&p, 0, sizeof(p));
+            strncpy(p.call, q.call, sizeof(p.call) - 1);
+            p.lat = q.lat; p.lon = q.lon;
+            p.course = q.course; p.speedKt = q.speedKt;
+            p.altFt = q.altFt; p.hasAlt = q.hasAlt;
+            strncpy(p.comment, q.comment, sizeof(p.comment) - 1);
+            strncpy(p.via, q.via, sizeof(p.via) - 1);
+            p.lastUnix = q.lastUnix;
+            p.symTable = '/'; p.symCode = 0;   // not stored before this port
+          }
+        }
+      } else {
+        got = pr.getBytes(key, buf + c * CH, cn * sizeof(PersistStation));
+      }
+      if (got != (size_t)(cn * (oldRec ? sizeof(PersistStationV2) : sizeof(PersistStation)))) {
+        Serial.printf("persist: chunk %d short read %u\n", c, (unsigned)got);
         break;
       }
       gotN += cn;
     }
+    if (buf2) free(buf2);
     n = gotN;
     if (!n) { Serial.println("persist: no chunk data"); pr.end(); return; }
   } else {
@@ -4362,6 +4463,8 @@ static void restoreStations() {
     st.speedKt = buf[i].speedKt;
     st.hasAlt = buf[i].hasAlt != 0;
     st.altFt = buf[i].altFt;
+    st.symTable = buf[i].symTable ? buf[i].symTable : '/';   // ICON PORT
+    st.symCode = buf[i].symCode;                             // ICON PORT (0 = unknown)
     strncpy(st.comment, buf[i].comment, sizeof(st.comment) - 1);
     strncpy(st.via, buf[i].via, sizeof(st.via) - 1);
     st.lastUnix = buf[i].lastUnix;
@@ -4738,10 +4841,14 @@ static void handleListTouch(int x, int y) {
 }
 
 // S3 v29b: shared by the touch list and the button list - centre
-// on the object and open its detail panel.
+// on the object and open its detail panel. The zoom bump is
+// touch-only: the button builds follow the JC543 spec (selection
+// never changes the zoom).
 static void listActivate(int id) {
   listOpen = false;
+#ifndef BUTTON_UI
   if (zoomLevel < 1) zoomLevel = 1;   // so the centre move is visible
+#endif
   if (screenMode == 0) {
     selected = id;
     selAcFlight[0] = 0; detailIsAc = false;
@@ -4997,23 +5104,28 @@ static void touchLoop() {
 #endif   // !BUTTON_UI
 
 #ifdef BUTTON_UI
-// ---- S3 v29b: 4-button UI for a non-touch LCD -------------------
+// ---- 4-button UI for a non-touch LCD ----------------------------
 // Buttons to GND, internal pull-ups (active LOW):
 //   A = GPIO4 (FLIGHT)   B = GPIO5 (AIS)
 //   C = GPIO6 (APRS)     D = GPIO7 (next object / detail)
+// Button operation follows the JC543 v14-v19 spec (ported
+// 2026-12-01 at the user's request):
 // Normal : A/B/C short = screen (press again on the same screen =
 //          LIST), A long = zoom -, B long = zoom +, C long =
-//          previous object, D short = next object (centre + one
-//          zoom step), D long = detail on.
-// LIST   : A = up, B = down (hold to repeat), C = select, D = close.
-// Detail : any short press closes it; A/B/C also change screen.
+//          back to the initial scale, D short = next object
+//          (centre only, no zoom), D long = detail of the
+//          selected object.
+// LIST   : A short = selection -, B short = selection + (wraps),
+//          long press (A/B/C) = detail of the selected station,
+//          D = close. Fires on release (M5 style, no auto-repeat).
+// Detail : any short press closes it (close only, the screen
+//          no longer changes with it); long presses do nothing.
 // BOOT (GPIO0) keeps its jobs: runtime portal and settings reset.
 #define BTN_LONG_MS 600
 static const uint8_t BTN_PINS[4] = {4, 5, 6, 7};
 static bool     btnDown[4]     = {false, false, false, false};
 static bool     btnLongDone[4] = {false, false, false, false};
 static uint32_t btnDownMs[4]   = {0, 0, 0, 0};
-static uint32_t btnRepMs[4]    = {0, 0, 0, 0};
 
 static void btnOpenList() {
   buildList();
@@ -5083,7 +5195,7 @@ static void btnFocusObject(int id, bool openDetail) {
     centerLon = aircraft[id].lon;
     if (openDetail) ensureRoute(selAcFlight);
   }
-  if (zoomLevel < maxZoomLevel()) zoomLevel++;
+  // JC543 v17 port: selection does NOT change the zoom
   clampCenter();
   detailOpen = openDetail;
   mapDirty = true;
@@ -5105,6 +5217,15 @@ static void btnCycleObject(int dir) {
   btnFocusObject(listIdx[next], false);
 }
 
+static void btnZoomHome() {
+  // JC543 v19 port: C long - back to the initial scale (the boot
+  // zoom, defaultZoomLevel()); centre and selection are kept.
+  zoomLevel = defaultZoomLevel();
+  clampCenter();
+  mapDirty = true;
+  fullRedraw = true;
+}
+
 static void btnDetailToggle() {
   int id = btnSelectedId();
   if (id < 0) {   // nothing selected: take the nearest, with detail
@@ -5121,34 +5242,33 @@ static void btnDetailToggle() {
 static void btnListMove(int d) {
   if (listCount == 0) return;
   listCursor += d;
-  if (listCursor < 0) listCursor = 0;
-  if (listCursor >= listCount) listCursor = listCount - 1;
+  if (listCursor >= listCount) listCursor = 0;   // wrap (JC543 v14 port, M5 style)
+  if (listCursor < 0) listCursor = listCount - 1;
   listPage = listCursor / LIST_ROWS;
   fullRedraw = true;
 }
 
 static void btnAction(int i, bool isLong) {
   if (listOpen) {
-    if (isLong) return;
-    if (i == 0) btnListMove(-1);
+    // JC543 v15 port: LIST operation (user spec) - short presses
+    // only move the selection (A -, B +); a long press on A/B/C
+    // opens the detail of the selected station; D closes.
+    if (i == 3) { listOpen = false; fullRedraw = true; }
+    else if (isLong) { if (listCount > 0) listActivate(listIdx[listCursor]); }
+    else if (i == 0) btnListMove(-1);
     else if (i == 1) btnListMove(1);
-    else if (i == 2) { if (listCount > 0) listActivate(listIdx[listCursor]); }
-    else if (i == 3) { listOpen = false; fullRedraw = true; }
     return;
   }
   if (detailOpen) {
-    if (isLong) return;
-    detailOpen = false;
-    fullRedraw = true;
-    if (i == 0 && screenMode != 1 && ((cfgScreens >> 1) & 1)) switchMode(1);
-    else if (i == 1 && screenMode != 2 && ((cfgScreens >> 2) & 1)) switchMode(2);
-    else if (i == 2 && screenMode != 0 && ((cfgScreens >> 0) & 1)) switchMode(0);
+    // JC543 v18 port: a short press closes the detail, nothing
+    // else (user spec); long presses do nothing here.
+    if (!isLong) { detailOpen = false; fullRedraw = true; }
     return;
   }
   if (i == 0) { if (isLong) btnZoom(-1); else btnTabPress(1); }              // A: FLIGHT
   else if (i == 1) { if (isLong) btnZoom(1); else btnTabPress(2); }          // B: AIS
-  else if (i == 2) { if (isLong) btnCycleObject(-1); else btnTabPress(0); }  // C: APRS
-  else if (i == 3) { if (isLong) btnDetailToggle(); else btnCycleObject(1); }  // D
+  else if (i == 2) { if (isLong) btnZoomHome(); else btnTabPress(0); }  // C: APRS / long = zoom home (JC543 v19)
+  else if (i == 3) { if (isLong) btnDetailToggle(); else btnCycleObject(1); }  // D: long = detail of the selection (JC543 v18)
 }
 
 static void buttonsLoop() {
@@ -5159,21 +5279,22 @@ static void buttonsLoop() {
       btnDown[i] = true;
       btnLongDone[i] = false;
       btnDownMs[i] = now;
-      btnRepMs[i] = now;
     } else if (down && btnDown[i]) {
-      // LIST cursor auto-repeat on A/B while held (no long action)
-      if (listOpen && (i == 0 || i == 1) && now - btnDownMs[i] > 450 &&
-          now - btnRepMs[i] >= 120) {
-        btnRepMs[i] = now;
-        btnListMove(i == 0 ? -1 : 1);
-      }
-      if (!btnLongDone[i] && now - btnDownMs[i] >= BTN_LONG_MS) {
+      // JC543 v14 port: in LIST nothing fires while held - the
+      // action is decided on release (M5 style), so a long press
+      // can mean "detail" instead of repeating the cursor.
+      if (!listOpen && !btnLongDone[i] && now - btnDownMs[i] >= BTN_LONG_MS) {
         btnLongDone[i] = true;
-        if (!(listOpen && (i == 0 || i == 1))) btnAction(i, true);
+        btnAction(i, true);
       }
     } else if (!down && btnDown[i]) {
       btnDown[i] = false;
-      if (!btnLongDone[i] && now - btnDownMs[i] >= 25) btnAction(i, false);
+      if (listOpen) {
+        if (now - btnDownMs[i] >= 25)
+          btnAction(i, now - btnDownMs[i] >= BTN_LONG_MS);
+      } else if (!btnLongDone[i] && now - btnDownMs[i] >= 25) {
+        btnAction(i, false);
+      }
     }
   }
 }
@@ -5278,6 +5399,13 @@ void setup() {
   Serial.printf("tls reserve early: %s (%u bytes)\n",
                 tlsReserve ? "ok" : "FAILED", (unsigned)tlsReserveBytes);
   tft.init();
+#ifdef LCD35S
+  tft.setColorDepth(24);   // S3 v42s: like the ILI9488 build - this
+                           // ST7796 also mangles pale mid-tones on the
+                           // 565 push path (map went pink, diag v4-v6),
+                           // while 888 pushes are faithful (diag v5/v6:
+                           // FILL == PUSH888, uncorrected B1.00 = gray)
+#endif
   tft.setRotation(1);   // S3: 240x320 portrait-native panel -> landscape
   // S3: the module LED pin is wired straight to 3.3V (Q1 transistor),
   // so the backlight is always fully on - no PWM control exists.
@@ -5285,14 +5413,16 @@ void setup() {
   tft.setFont(&fonts::Font2);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setCursor(10, 10);
-#if defined(LCD35) && defined(BUTTON_UI)
-  tft.print("APRS Map Viewer S3 v40");
+#if defined(LCD35S)
+  tft.print("APRS Map Viewer S3 v45s");
+#elif defined(LCD35) && defined(BUTTON_UI)
+  tft.print("APRS Map Viewer S3 v43");
 #elif defined(LCD35)
-  tft.print("APRS Map Viewer S3 v40t");
+  tft.print("APRS Map Viewer S3 v42t");
 #elif defined(BUTTON_UI)
-  tft.print("APRS Map Viewer S3 v29b");
+  tft.print("APRS Map Viewer S3 v31b");
 #else
-  tft.print("APRS Map Viewer S3 v28");
+  tft.print("APRS Map Viewer S3 v29");
 #endif
   // v77 diagnostic: show WHY the previous boot ended, on the splash
   // itself and on serial. The user saw occasional reboots on station

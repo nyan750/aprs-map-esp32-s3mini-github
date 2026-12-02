@@ -22,9 +22,13 @@
 //   (see src/main.cpp panelPack565 / colorAt). The 3.5" panel does
 //   NOT byte-swap, and its 565 push path renders pale mid-tones
 //   pink - the LCD35 build converts map pixels to RGB888 at push
-//   time instead (see src/main.cpp pushMap565).
+//   time instead (see src/main.cpp pushMap565). The blue 3.5"
+//   ST7796 module uses env esp32-s3-supermini-35s (-DLCD35S=1);
+//   same 480x320 geometry and wiring, Panel_ST7796, also RGB888.
 class LGFX : public lgfx::LGFX_Device {
-#ifdef LCD35
+#ifdef LCD35S
+  lgfx::Panel_ST7796    _panel;   // S3 v42s: blue 3.5" 480x320 ST7796 module (3.3V)
+#elif defined(LCD35)
   lgfx::Panel_ILI9488   _panel;   // S3 v30: 3.5" 480x320 module
 #else
   lgfx::Panel_ILI9341   _panel;
@@ -40,7 +44,7 @@ public:
       auto cfg = _bus.config();
       cfg.spi_host    = SPI2_HOST;
       cfg.spi_mode    = 0;
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
       cfg.freq_write  = 40000000;   // S3 v36: was 20 MHz - the 480x320
                                     // frame in 888 is 3x the bytes of the
                                     // 2.8" build, so 20 MHz made zoom
@@ -65,7 +69,7 @@ public:
       cfg.pin_cs   = 10;
       cfg.pin_rst  = 8;
       cfg.pin_busy = -1;
-#ifdef LCD35
+#if defined(LCD35) || defined(LCD35S)
       cfg.panel_width   = 320;
       cfg.panel_height  = 480;
       cfg.memory_width  = 320;

@@ -57,17 +57,29 @@ public:
       cfg.spi_3wire   = false;
       cfg.use_lock    = true;
       cfg.dma_channel = SPI_DMA_CH_AUTO;
+#ifdef XIAO_PLUS_FRONT_PINS
+      cfg.pin_sclk = 9;   // D10
+      cfg.pin_mosi = 8;   // D9
+      cfg.pin_miso = -1;  // front-header-only wiring
+      cfg.pin_dc   = 7;   // D8
+#else
       cfg.pin_sclk = 12;
       cfg.pin_mosi = 11;
       cfg.pin_miso = 13;
       cfg.pin_dc   = 9;
+#endif
       _bus.config(cfg);
       _panel.setBus(&_bus);
     }
     {
       auto cfg = _panel.config();
+#ifdef XIAO_PLUS_FRONT_PINS
+      cfg.pin_cs   = 43;  // D6
+      cfg.pin_rst  = 44;  // D7
+#else
       cfg.pin_cs   = 10;
       cfg.pin_rst  = 8;
+#endif
       cfg.pin_busy = -1;
 #if defined(LCD35) || defined(LCD35S)
       cfg.panel_width   = 320;
@@ -101,11 +113,20 @@ public:
       cfg.pin_int  = 1;
       cfg.bus_shared = false;
       cfg.offset_rotation = 0;
+#ifdef XIAO_PLUS_FRONT_PINS
+      cfg.spi_host = SPI3_HOST;
+      cfg.pin_sclk = 6;   // D5
+      cfg.pin_mosi = 5;   // D4
+      cfg.pin_miso = 4;   // D3
+      cfg.pin_cs   = 2;   // D1
+      cfg.pin_int  = 1;   // D0
+#else
       cfg.spi_host = SPI3_HOST;
       cfg.pin_sclk = 6;
       cfg.pin_mosi = 5;
       cfg.pin_miso = 4;
       cfg.pin_cs   = 2;
+#endif
       _touch.config(cfg);
       _panel.setTouch(&_touch);
     }

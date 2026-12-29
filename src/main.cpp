@@ -730,7 +730,7 @@ static void ensureRoute(const char* fl) {
   r.ok = r.orig[0] && r.dest[0];
 }
 
-// ---------------- ships (AIS) ----------------
+// ---------------- ships (AIS via aisstream.io) ----------------
 // Live vessel positions streamed over a WebSocket (see the AIS engine
 // further down). ShipStaticData (name / destination / type) arrives
 // only occasionally, so those fields fill in whenever they turn up.
@@ -744,6 +744,7 @@ struct Ship {
   double lat = 0, lon = 0;
   float sog = 0;          // knots
   float cog = 361;        // deg, 361 = not available
+  float heading = 511;    // deg, 511 = not available
   int navStatus = -1;
   int type = -1;
   uint32_t lastMs = 0;
@@ -770,7 +771,7 @@ static Ship* findShip(uint32_t mmsi, bool create) {
   }
   if (!create) return nullptr;
   Ship* s = freeSlot ? freeSlot : oldest;
-  if (s) { memset(s, 0, sizeof(Ship)); s->cog = 361; s->navStatus = -1; s->type = -1; }
+  if (s) { memset(s, 0, sizeof(Ship)); s->cog = 361; s->heading = 511; s->navStatus = -1; s->type = -1; }
   return s;
 }
 
@@ -965,8 +966,8 @@ static bool   geoToPx(double lat, double lon, int& px, int& py);
 #undef MAPS
 #define MAP_COUNT 2
 static MapDef MAP_LIST[MAP_COUNT] = {   // non-const: bounds are replaced when generated maps are active (v79)
-  { "/map1.bmp", "MAP1",  35.90, 35.30, 139.30, 140.20 },  // example bounds (Tokyo area) - replaced by the generated map
-  { "/map2.bmp", "MAP2",  35.80, 35.55, 139.55, 139.95 },  // example bounds (Tokyo area)
+  { "/map1.bmp", "MAP1",  35.90, 35.30, 139.30, 140.20 },  // sample bounds (Tokyo area)
+  { "/map2.bmp", "MAP2", 35.80, 35.55, 139.55, 139.95 },  // sample bounds (Tokyo area)
 };
 
 // ---------------- on-device map generation (v80: synced with the M5 build v8.21) --------
@@ -2245,7 +2246,7 @@ static bool geoToPx(double lat, double lon, int& px, int& py) {
 }
 
 // Startup/reset zoom: the whole map fitted to the screen (level 0), so
-// the whole map is what you see first. Zoom in with [+] / station taps.
+// map1 is what you see first. Zoom in with [+] / station taps.
 static int maxZoomLevel() {
   return 5;   // S3 v9 (= 028 v186N): six steps (x0.5 .. x3.0)
 }
@@ -2300,23 +2301,42 @@ static uint16_t* emitTarget = nullptr;
 // <=8-row slices; if it cannot be allocated, fall back to the 565
 // push (wrong colours, still a map).
 #if defined(LCD35) || defined(LCD35S)
-static uint8_t* mapStage888 = nullptr;
+// S3 v48t: STATIC stage buffer. The lazy heap_caps_malloc(INTERNAL|DMA)
+// could fail on the touch build (first push happens after TLS reserve
+// + frame buffer + sea mask have carved the DMA pool), silently
+// falling back to the 565 push whose mid-tones are wrong on this
+// panel (land dark navy, sea cyan - v44t/v47t photo 2026-12-27,
+// while the button build's map was normal). Static DRAM is
+// DMA-capable on ESP32-S3; alignas(16) for the DMA engine.
+#ifdef CYD35
+static uint8_t* mapStage888 = nullptr;  // CYD DRAM tight: heap stage
+#define MAP_STAGE_ROWS 8
+#else
+static alignas(16) uint8_t mapStage888[SCR_W * 16 * 3];
+#define MAP_STAGE_ROWS 16
+#endif
 static void pushMap565(int x, int y, int w, int h, const uint16_t* src) {
+  static uint8_t lut5[32], lut6[64];
+  static bool lutInit = false;
+  if (!lutInit) {
+    for (int i = 0; i < 32; i++) lut5[i] = (uint8_t)((i << 3) | (i >> 2));
+    for (int i = 0; i < 64; i++) lut6[i] = (uint8_t)((i << 2) | (i >> 4));
+    lutInit = true;
+  }
+#ifdef CYD35
   if (!mapStage888)
-    mapStage888 = (uint8_t*)heap_caps_malloc(SCR_W * 8 * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    mapStage888 = (uint8_t*)heap_caps_malloc(SCR_W * MAP_STAGE_ROWS * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
   if (!mapStage888) { G->pushImage(x, y, w, h, src); return; }
-  for (int r0 = 0; r0 < h; r0 += 8) {
-    int n = min(8, h - r0);
+#endif
+  for (int r0 = 0; r0 < h; r0 += MAP_STAGE_ROWS) {
+    int n = min(MAP_STAGE_ROWS, h - r0);
     uint8_t* d = mapStage888;
+    const uint16_t* sp = src + (size_t)r0 * w;
     for (int i = 0; i < w * n; i++) {
-      uint16_t v = src[(size_t)r0 * w + i];
-      uint16_t r5 = (v >> 11) & 31, g6 = (v >> 5) & 63, b5 = v & 31;
-      // lgfx::rgb888_t stores b,g,r in memory order - write the
-      // bytes in THAT order (v33 wrote r,g,b and the sea came out
-      // orange).
-      *d++ = (uint8_t)((b5 << 3) | (b5 >> 2));
-      *d++ = (uint8_t)((g6 << 2) | (g6 >> 4));
-      *d++ = (uint8_t)((r5 << 3) | (r5 >> 2));
+      uint16_t v = sp[i];
+      *d++ = lut5[v & 31];
+      *d++ = lut6[(v >> 5) & 63];
+      *d++ = lut5[(v >> 11) & 31];
     }
     G->pushImage(x, y + r0, w, n, (lgfx::rgb888_t*)mapStage888);
   }
@@ -2423,8 +2443,8 @@ static inline bool inkLineAt(int sx, int sy) {   // unthinned line eligibility
   if (g >= 153) return false;
   if (!mapCoastAt(sx, sy)) return true;
   // v108: coast-CLASS ink far from the real sea is a border / river
-  // line misclassified at generation time - inland water (irrigation
-  // ponds, rivers) puts 'sea' bits all over the plain, so
+  // line misclassified at generation time - inland water (the sample area's
+  // irrigation ponds, rivers) puts 'sea' bits all over the plain, so
   // most plain borders came out coast-class and were drawn black.
   // Only ink actually touching the sea mask is a true coastline:
   // keep that black, draw the rest green. Render-side only.
@@ -2865,6 +2885,21 @@ static void drawMap() {
   // (colorAt recomputed these with 4 software double divisions for
   // EVERY pixel - a large slice of the ~1,090 ms render).
   static int colSrcX0[SCR_W], colSrcX1[SCR_W];
+  // XIAO v44t-xiao: zoom (smooth colour) column table - sx0 and
+  // fixed-point fx per screen column, replacing per-pixel double
+  // division + bilinear in colorAt with integer math.
+  static int16_t zoomSx0[SCR_W];
+  static uint8_t zoomFx[SCR_W];
+  bool zoomFast = (genColorActive && vScale > 1.0);
+  if (zoomFast) {
+    for (int ix = 0; ix < SCR_W; ix++) {
+      double srcXf = vRectX0 + ix / vScale;
+      int sx0 = (int)srcXf; if (sx0 < 0) sx0 = 0; if (sx0 >= MAP_W) sx0 = MAP_W - 1;
+      double fx = srcXf - floor(srcXf); if (fx < 0) fx = 0; if (fx > 1) fx = 1;
+      zoomSx0[ix] = sx0;
+      zoomFx[ix] = (uint8_t)(fx * 255.0 + 0.5);
+    }
+  }
   bool colorFast = (genColorActive && vScale <= 1.0);
   if (colorFast) {
     for (int ix = 0; ix < SCR_W; ix++) {
@@ -2884,7 +2919,7 @@ static void drawMap() {
   chunkRows = 0;
   for (int y = 0; y < SCR_H; y++) {
 #ifndef BUTTON_UI
-    if (y && (y & 31) == 0) captureTouchDuringRender();
+    if (y && (y & 63) == 0) captureTouchDuringRender();  // v44t-xiao: half as often
 #endif
     int iy = y - vYOff;
     if (iy < 0 || iy >= vImgRows) {                 // letterbox margin
@@ -2894,9 +2929,41 @@ static void drawMap() {
     }
     if (smooth) {
       if (genColorActive) {   // v128: stored colour image
-        for (int x = 0; x < SCR_W; x++) {
-          int ix = x - vXOff;
-          rowPixBuf[x] = (ix < 0 || ix >= vImgCols) ? 0 : colorAt(ix, iy);
+        if (zoomFast) {
+          double srcYf = vRectY0 + iy / vScale;
+          int sy0 = (int)srcYf; if (sy0 < 0) sy0 = 0; if (sy0 >= MAP_H) sy0 = MAP_H - 1;
+          int sy1 = min(sy0 + 1, MAP_H - 1);
+          double fyd = srcYf - floor(srcYf); if (fyd < 0) fyd = 0; if (fyd > 1) fyd = 1;
+          int fy = (int)(fyd * 255.0 + 0.5), ify = 255 - fy;
+          const uint16_t* row0 = (const uint16_t*)(genColorPtr + (size_t)sy0 * 640 * 2);
+          const uint16_t* row1 = (const uint16_t*)(genColorPtr + (size_t)sy1 * 640 * 2);
+          for (int x = 0; x < SCR_W; x++) {
+            int ix = x - vXOff;
+            if (ix < 0 || ix >= vImgCols) { rowPixBuf[x] = 0; continue; }
+            int sx0 = zoomSx0[ix];
+            int sx1 = min(sx0 + 1, MAP_W - 1);
+            int fx = zoomFx[ix], ifx = 255 - fx;
+            int w00 = ifx * ify, w10 = fx * ify, w01 = ifx * fy, w11 = fx * fy;
+            uint16_t p00 = row0[sx0], p10 = row0[sx1], p01 = row1[sx0], p11 = row1[sx1];
+            p00 = (uint16_t)((p00 << 8) | (p00 >> 8));
+            p10 = (uint16_t)((p10 << 8) | (p10 >> 8));
+            p01 = (uint16_t)((p01 << 8) | (p01 >> 8));
+            p11 = (uint16_t)((p11 << 8) | (p11 >> 8));
+            int rr = ((((p00 >> 11) & 31) << 3) * w00 + (((p10 >> 11) & 31) << 3) * w10
+                    + (((p01 >> 11) & 31) << 3) * w01 + (((p11 >> 11) & 31) << 3) * w11) / 65025;
+            int gg = ((((p00 >> 5) & 63) << 2) * w00 + (((p10 >> 5) & 63) << 2) * w10
+                    + (((p01 >> 5) & 63) << 2) * w01 + (((p11 >> 5) & 63) << 2) * w11) / 65025;
+            int bb = (((p00 & 31) << 3) * w00 + ((p10 & 31) << 3) * w10
+                    + ((p01 & 31) << 3) * w01 + ((p11 & 31) << 3) * w11) / 65025;
+            rowPixBuf[x] = isSeaColor(rr, gg, bb)
+                ? colorPack((rr * 42 + 50) / 100, (gg * 68 + 50) / 100, (bb * 85 + 50) / 100)
+                : colorPack((rr * 65 + 50) / 100, (gg * 65 + 50) / 100, (bb * 65 + 50) / 100);
+          }
+        } else {
+          for (int x = 0; x < SCR_W; x++) {
+            int ix = x - vXOff;
+            rowPixBuf[x] = (ix < 0 || ix >= vImgCols) ? 0 : colorAt(ix, iy);
+          }
         }
         emitLine(y);
         continue;
@@ -3090,9 +3157,9 @@ static uint32_t snapTrailOldest[MAX_STATIONS] = {};
 static uint32_t snapTrailNewest[MAX_STATIONS] = {};
 // JC543 v12/v17/v20 screen spec, ported to the button builds
 // (2026-12-01): selected object = RED, APRS moving stations =
-// CYAN, detail/LIST panels on pure black. The touch builds keep
-// the settled scheme (selected yellow, moving red, dark-slate
-// panels).
+// CYAN, detail/LIST panels on pure black. The touch builds and
+// the CYD keep the settled scheme (selected yellow, moving red,
+// dark-slate panels).
 #ifdef BUTTON_UI
 #define COL_SELECTED TFT_RED
 #define COL_MOVING   TFT_CYAN
@@ -3123,8 +3190,10 @@ static bool repairErased = false;   // repairMovedObjects() restored a rect
 static void drawHomeMarker() {
   int px, py;
   // Home marker = a small handmade house icon at the configured
-  // home position (black house, white outline and door). Called
-  // from the common redraw path, so it appears on every screen.
+  // home position (JC543 v21, black since v22; ported to this
+  // family 2026-12-02 at the user's request - he looked for the
+  // house, not the red cross). Called from the common redraw
+  // path, so it appears on every screen.
   if (geoToPx(homeLat, homeLon, px, py) && py >= BAR_H) {
     // white underlay, grown 1 px, as the outline
     G->fillTriangle(px - 8, py - 1, px + 8, py - 1, px, py - 10, TFT_WHITE);
@@ -3401,6 +3470,32 @@ static void acTrailsUpdate() {
   }
 }
 
+// XIAO v45t-xiao: tar1090-style aircraft silhouette, rotated to track.
+// Local coords: x = right wing, y = nose. ~22 px long.
+static void drawPlaneIcon(int px, int py, float trackDeg, uint16_t col) {
+  float r = trackDeg * (float)DEG_TO_RAD;
+  float sn = sinf(r), cs = cosf(r);
+  // shape parts as polygons (fuselage, main wing, tailplane)
+  static const float fuse[][2] = {{0,11},{1.6,7},{2,0},{1.6,-7},{0,-9},{-1.6,-7},{-2,0},{-1.6,7}};
+  static const float wing[][2] = {{1.5,3},{11,-3},{11,-5},{1.5,-2},{-1.5,-2},{-11,-5},{-11,-3},{-1.5,3}};
+  static const float tail[][2] = {{1,-6.5},{5.5,-9.5},{5.5,-11},{0,-9.5},{-5.5,-11},{-5.5,-9.5},{-1,-6.5}};
+  auto pt = [&](const float p[2], float scale, int& ox, int& oy) {
+    float lx = p[0] * scale, ly = p[1] * scale;
+    ox = px + (int)lroundf(lx * cs + ly * sn);
+    oy = py + (int)lroundf(lx * sn - ly * cs);
+  };
+  auto poly = [&](const float pts[][2], int n, float scale, uint16_t c) {
+    int x0,y0; pt(pts[0],scale,x0,y0);
+    for (int i=1;i+1<n;i++) {
+      int x1,y1,x2,y2; pt(pts[i],scale,x1,y1); pt(pts[i+1],scale,x2,y2);
+      G->fillTriangle(x0,y0,x1,y1,x2,y2,c);
+    }
+  };
+  // black outline pass (slightly larger), then colour pass
+  poly(wing,8,1.18f,TFT_BLACK); poly(tail,7,1.18f,TFT_BLACK); poly(fuse,8,1.18f,TFT_BLACK);
+  poly(wing,8,1.0f,col); poly(tail,7,1.0f,col); poly(fuse,8,1.0f,col);
+}
+
 static void drawAircraft() {
   int px, py;
   for (int i = 0; i < acCount; i++) {
@@ -3449,23 +3544,15 @@ static void drawAircraft() {
       snapAcTrailBox[i][0] = bx0; snapAcTrailBox[i][1] = by0;
       snapAcTrailBox[i][2] = bx1; snapAcTrailBox[i][3] = by1;
     }
-    // small triangle pointing along the track, cyan like a radar plot
-    float r = aircraft[i].track * (float)DEG_TO_RAD;
-    float sn = sinf(r), cs = cosf(r);
-    int nx = px + (int)(9 * sn),  ny = py - (int)(9 * cs);         // nose
-    int bx = px - (int)(6 * sn),  by = py + (int)(6 * cs);         // tail centre
-    int lx = bx + (int)(5 * cs),  ly = by + (int)(5 * sn);
-    int rx = bx - (int)(5 * cs),  ry = by - (int)(5 * sn);
-    G->fillTriangle(nx, ny, lx, ly, rx, ry, col);
-    G->fillCircle(px, py, 1, TFT_WHITE);
+    drawPlaneIcon(px, py, aircraft[i].track, col);
     G->setTextWrap(false);   // v183N: clip at the right edge, never wrap to the left
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
-    G->setCursor(px + 7, py - 5); G->print(aircraft[i].flight);
-    G->setCursor(px + 9, py - 5); G->print(aircraft[i].flight);
-    G->setCursor(px + 8, py - 6); G->print(aircraft[i].flight);
-    G->setCursor(px + 8, py - 4); G->print(aircraft[i].flight);
-    G->setCursor(px + 8, py - 5);
+    G->setCursor(px + 12, py - 5); G->print(aircraft[i].flight);
+    G->setCursor(px + 14, py - 5); G->print(aircraft[i].flight);
+    G->setCursor(px + 13, py - 6); G->print(aircraft[i].flight);
+    G->setCursor(px + 13, py - 4); G->print(aircraft[i].flight);
+    G->setCursor(px + 13, py - 5);
     G->setTextColor(col);
     G->print(aircraft[i].flight);
   }
@@ -3484,6 +3571,39 @@ static bool snapShipUnder[MAX_SHIPS] = {};     // underway shape as drawn (v78)
 static char snapShipName[MAX_SHIPS][24] = {};  // label as drawn (v78)
 static uint32_t snapSelShipMmsi = 0;           // selection as drawn (v78)
 
+// XIAO v46t-xiao: ShipXplorer-style ship silhouette, rotated to COG.
+// Local coords: x = starboard, y = bow. ~20 px long, pointed bow,
+// parallel mid-body and a squared stern, with a small bridge block.
+static void drawShipIcon(int px, int py, float cogDeg, uint16_t col) {
+  float r = cogDeg * (float)DEG_TO_RAD;
+  float sn = sinf(r), cs = cosf(r);
+  static const float hull[][2] = {{0,10},{2.8,5},{3.2,-2},{2.4,-8},{1.2,-10},{-1.2,-10},{-2.4,-8},{-3.2,-2},{-2.8,5}};
+  static const float bridge[][2] = {{-1.7,-3.5},{1.7,-3.5},{1.7,-6.5},{-1.7,-6.5}};
+  auto pt = [&](const float p[2], float scale, int& ox, int& oy) {
+    float lx = p[0] * scale, ly = p[1] * scale;
+    ox = px + (int)lroundf(lx * cs + ly * sn);
+    oy = py + (int)lroundf(lx * sn - ly * cs);
+  };
+  auto poly = [&](const float pts[][2], int n, float scale, uint16_t c) {
+    int x0,y0; pt(pts[0],scale,x0,y0);
+    for (int i=1;i+1<n;i++) {
+      int x1,y1,x2,y2; pt(pts[i],scale,x1,y1); pt(pts[i+1],scale,x2,y2);
+      G->fillTriangle(x0,y0,x1,y1,x2,y2,c);
+    }
+  };
+  poly(hull,9,1.22f,TFT_BLACK);   // outline pass
+  poly(hull,9,1.0f,col);
+  poly(bridge,4,1.0f,TFT_WHITE);  // superstructure block aft
+}
+
+// XIAO v47t-xiao: icon direction - COG while underway, true heading
+// when slow/moored or COG unavailable (360/511 = not available).
+static float shipDirDeg(const Ship& sh) {
+  if (sh.sog >= 0.5f && sh.cog >= 0.0f && sh.cog < 360.0f) return sh.cog;
+  if (sh.heading >= 0.0f && sh.heading < 360.0f) return sh.heading;
+  if (sh.cog >= 0.0f && sh.cog < 360.0f) return sh.cog;
+  return 0.0f;
+}
 static void drawShips() {
   int px, py;
   for (int i = 0; i < MAX_SHIPS; i++) {
@@ -3501,40 +3621,26 @@ static void drawShips() {
     // selection) - anchored ships otherwise got fully redrawn on
     // every AIS update even though they never move.
     if (skipUnchanged && snapShipPx[i] == px && snapShipPy[i] == py &&
-        snapShipMmsi[i] == ships[i].mmsi && snapShipCog[i] == ships[i].cog &&
+        snapShipMmsi[i] == ships[i].mmsi && snapShipCog[i] == shipDirDeg(ships[i]) &&
         snapShipUnder[i] == underway && !strcmp(snapShipName[i], label) &&
         sel == (snapShipMmsi[i] == snapSelShipMmsi && snapSelShipMmsi != 0))
       continue;
     snapShipPx[i] = px; snapShipPy[i] = py;
     snapShipMmsi[i] = ships[i].mmsi;
-    snapShipCog[i] = ships[i].cog;
+    snapShipCog[i] = shipDirDeg(ships[i]);
     snapShipUnder[i] = underway;
     strncpy(snapShipName[i], label, sizeof(snapShipName[i]) - 1);
     snapShipName[i][sizeof(snapShipName[i]) - 1] = 0;
     uint16_t col = sel ? COL_SELECTED : TFT_CYAN;   // S3 v10: cyan (user trial; was APRS orange)
-    if (underway) {
-      // triangle pointing along the course over ground
-      float r = ships[i].cog * (float)DEG_TO_RAD;
-      float sn = sinf(r), cs = cosf(r);
-      int nx = px + (int)(9 * sn),  ny = py - (int)(9 * cs);
-      int bx = px - (int)(6 * sn),  by = py + (int)(6 * cs);
-      int lx = bx + (int)(5 * cs),  ly = by + (int)(5 * sn);
-      int rx = bx - (int)(5 * cs),  ry = by - (int)(5 * sn);
-      G->fillTriangle(nx, ny, lx, ly, rx, ry, col);
-    } else {
-      // anchored / moored / drifting: a small square
-      G->fillRect(px - 4, py - 4, 9, 9, col);
-      G->drawRect(px - 4, py - 4, 9, 9, TFT_BLACK);
-    }
-    G->fillCircle(px, py, 1, TFT_WHITE);
+    drawShipIcon(px, py, shipDirDeg(ships[i]), col);
     G->setTextWrap(false);   // v183N: clip at the right edge, never wrap to the left
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
-    G->setCursor(px + 7, py - 5); G->print(label);
-    G->setCursor(px + 9, py - 5); G->print(label);
-    G->setCursor(px + 8, py - 6); G->print(label);
-    G->setCursor(px + 8, py - 4); G->print(label);
-    G->setCursor(px + 8, py - 5);
+    G->setCursor(px + 12, py - 5); G->print(label);
+    G->setCursor(px + 14, py - 5); G->print(label);
+    G->setCursor(px + 13, py - 6); G->print(label);
+    G->setCursor(px + 13, py - 4); G->print(label);
+    G->setCursor(px + 13, py - 5);
     G->setTextColor(col);
     G->print(label);
   }
@@ -3867,7 +3973,7 @@ static void repairMovedObjects() {
     bool same = ships[i].used && ships[i].hasPos && ships[i].mmsi == snapShipMmsi[i] &&
                 geoToPx(ships[i].lat, ships[i].lon, px, py) &&
                 py >= BAR_H + 4 && px == snapShipPx[i] && py == snapShipPy[i] &&
-                ships[i].cog == snapShipCog[i] && underwayNow == snapShipUnder[i] &&
+                shipDirDeg(ships[i]) == snapShipCog[i] && underwayNow == snapShipUnder[i] &&
                 !strcmp(labelNow, snapShipName[i]);   // v78: course/shape/label all as drawn
     if (same) continue;
     char oldLabel[24];
@@ -4305,10 +4411,15 @@ struct PersistStationV1 {        // v35-v40 layout (144 B), for migration
 static uint32_t lastPersistMs = 0;
 static bool ntpStarted = false, stRestored = false;
 
+// CYD port: saveStations/restoreStations each held a 9,984 B static
+// PersistStation buffer; on the classic ESP32 that overflows DRAM
+// (S3 has more SRAM). They run sequentially, never nested, so they
+// now share ONE static buffer (also frees 9,984 B on the S3 builds).
+static PersistStation persistBuf[MAX_STATIONS];
 static void saveStations() {
   time_t t = time(nullptr);
   if (t < 1700000000) return;
-  static PersistStation buf[MAX_STATIONS];
+  PersistStation* buf = persistBuf;
   int n = 0;
   uint32_t nowM = millis();
   for (int i = 0; i < MAX_STATIONS; i++) {
@@ -4373,7 +4484,7 @@ static void restoreStations() {
   pr.begin("aprsst", true);
   int n = pr.getInt("count", 0);
   if (n <= 0 || n > MAX_STATIONS) { Serial.printf("persist: no data (count %d)\n", n); pr.end(); return; }
-  static PersistStation buf[MAX_STATIONS];
+  PersistStation* buf = persistBuf;
   // v73: chunked layout t0..t6 (8 stations each) first; fall back to the
   // old single "tbl" blob (incl. v35-v40 records) when no chunks exist.
   if (pr.getBytesLength("t0") > 0) {
@@ -4665,14 +4776,25 @@ static void aprsLoop() {
 }
 
 // ---------------- AIS ships (Open Waters snapshot) ----------------
-// AIS comes from the Open Waters (aiscast) snapshot API: it
-// aggregates several AIS networks (AISHub and others) and serves a
-// GeoJSON snapshot of the vessels inside a bounding box over plain
-// HTTPS - no API key needed. Polled every 60 s while the AIS screen
-// is shown (plus once on tab arrival); this is the only AIS source.
-// Runs on the Core 0 task; the map chunk is freed first for
-// handshake headroom, like an ADS-B fetch.
+// S3 v27: the aisstream WebSocket stream is GONE (user decision:
+// the snapshot alone is sufficient, and it needs no API key). The
+// whole stream stack - socket, WebSocket framing, subscription,
+// parseAis, the inflate pair - was removed, along with the
+// portal's AIS key field and the NVS key setting.
 static void fetchAisSnapshotDo() {
+  // S3 v25 (user request): second AIS source, mirroring the ADS-B
+  // dual source of v23. aisstream's regional coverage has gaps
+  // (2026-11-21 evening: connected + subscribed, yet zero ships
+  // for hours while a local receiver heard 5+). Open Waters
+  // (aiscast) aggregates AISHub + aisstream + other networks and
+  // serves a snapshot over plain HTTPS, no key needed; verified
+  // live from the host 2026-11-22 (81 vessels in the sample area,
+  // most of them via AISHub).
+  // S3 v26: snapshot promoted to primary. S3 v27 (user decision):
+  // the stream is removed - this poll, every 60 s while the AIS
+  // screen is shown, is the ONLY AIS source. Runs on the Core 0
+  // task; the map chunk is freed first for handshake headroom,
+  // like an ADS-B fetch.
   if (WiFi.status() != WL_CONNECTED) return;
   freeMapChunk();
   WiFiClientSecure client;
@@ -4684,7 +4806,7 @@ static void fetchAisSnapshotDo() {
            "https://ais.openwaters.io/v1/vessels?bbox=%.4f,%.4f,%.4f,%.4f&kind=vessel",
            MAP_LIST[1].south, MAP_LIST[1].west, MAP_LIST[1].north, MAP_LIST[1].east);
   if (!http.begin(client, url)) return;
-  http.addHeader("User-Agent", "APRSMap-ESP32/1.0");
+  http.addHeader("User-Agent", String("APRSMap-ESP32/1.0 (contact: ") + cfgCall + ")");
   // S3 v28 diag: http -1 on v27 - separate DNS / heap / TLS causes
   // before changing anything else (same pattern as fetchFromSource).
   {
@@ -4704,7 +4826,7 @@ static void fetchAisSnapshotDo() {
     http.end();
     delay(700);
     if (!http.begin(client, url)) return;
-    http.addHeader("User-Agent", "APRSMap-ESP32/1.0");
+    http.addHeader("User-Agent", String("APRSMap-ESP32/1.0 (contact: ") + cfgCall + ")");
     code = http.GET();
     if (code < 0) {
       client.lastError(ebuf, sizeof(ebuf));
@@ -4764,16 +4886,23 @@ static void fetchAisSnapshotDo() {
     s->used = true; s->hasPos = true; s->mmsi = mmsi;
     s->lat = la; s->lon = lo;
     double v;
-    if (jsonNumField(body, "\"sog\":", m, segEnd, v)) s->sog = (v <= 102.2) ? (float)v : 0;
-    if (jsonNumField(body, "\"cog\":", m, segEnd, v)) s->cog = (float)v;
-    if (jsonNumField(body, "\"nav_status\":", m, segEnd, v)) s->navStatus = (int)v;
-    if (jsonNumField(body, "\"type\":", m, segEnd, v)) s->type = (int)v;
+    // XIAO v47t-xiao: search from the feature start (c), not from
+    // mmsi - Open Waters properties are alphabetical, so cog /
+    // heading / sog sit BEFORE mmsi and were never found, leaving
+    // every ship pointing north.
+    if (jsonNumField(body, "\"sog\":", c, segEnd, v)) s->sog = (v <= 102.2) ? (float)v : 0;
+    if (jsonNumField(body, "\"cog\":", c, segEnd, v)) s->cog = (v < 360.0) ? (float)v : 361.0f;
+    if (jsonNumField(body, "\"heading\":", c, segEnd, v)) s->heading = (v < 360.0) ? (float)v : 511.0f;
+    if (jsonNumField(body, "\"nav_status\":", c, segEnd, v)) s->navStatus = (int)v;
+    if (jsonNumField(body, "\"type\":", c, segEnd, v)) s->type = (int)v;
+    if (total < 5) Serial.printf("AIS cog dbg: %lu sog %.1f cog %.1f hdg %.0f\n",
+                                 (unsigned long)mmsi, s->sog, s->cog, s->heading);
     char buf[28];
-    if (jsonStrField(body, "\"name\":\"", m, segEnd, buf, sizeof(buf))) {
+    if (jsonStrField(body, "\"name\":\"", c, segEnd, buf, sizeof(buf))) {
       trimSpaces(buf);
       if (buf[0]) { strncpy(s->name, buf, sizeof(s->name) - 1); s->name[sizeof(s->name) - 1] = 0; }
     }
-    if (jsonStrField(body, "\"destination\":\"", m, segEnd, buf, sizeof(buf))) {
+    if (jsonStrField(body, "\"destination\":\"", c, segEnd, buf, sizeof(buf))) {
       trimSpaces(buf);
       if (strncmp(buf, "\\u003e", 6) == 0) {   // ">JP ..." port prefix
         memmove(buf + 1, buf + 6, strlen(buf + 6) + 1);
@@ -5023,14 +5152,30 @@ static int readTouchConfirmed(int& mx, int& my) {
   // with y as-is (diag s3 v12/v17 corner proof).
   lgfx::touch_point_t p, q;
   if (!tft.getTouchRaw(&p, 1)) return 0;
+#ifdef CYD35
+  // CYD v8: the touch axes are SWAPPED - raw Y tracks display X (inverted)
+  // and raw X tracks display Y (direct). Corner proof 2026-12-12, and the
+  // AIS-tab tap (raw 357,3444 -> 63,2) confirms it. v7 had the axes the
+  // wrong way round (direct), which is why taps landed far from the finger.
+  int x1 = constrain(map((int)p.y, 3937, 237, 0, SCR_W - 1), 0, SCR_W - 1);
+  int y1 = constrain(map((int)p.x, 329, 3750, 0, SCR_H - 1), 0, SCR_H - 1);
+#else
   int32_t gx1, gy1;
   if (!tft.getTouch(&gx1, &gy1)) return 0;
   int x1 = constrain((SCR_W - 1) - (int)gx1, 0, SCR_W - 1);
   int y1 = constrain((int)gy1, 0, SCR_H - 1);
+#endif
   delay(6);
   if (!tft.getTouchRaw(&q, 1)) return 2;
+#ifdef CYD35
+  int x2 = constrain(map((int)q.y, 3937, 237, 0, SCR_W - 1), 0, SCR_W - 1);
+  int y2 = constrain(map((int)q.x, 329, 3750, 0, SCR_H - 1), 0, SCR_H - 1);
+#else
   int32_t gx2, gy2;
   if (!tft.getTouch(&gx2, &gy2)) return 2;
+  int x2 = constrain((SCR_W - 1) - (int)gx2, 0, SCR_W - 1);
+  int y2 = constrain((int)gy2, 0, SCR_H - 1);
+#endif
   // PENIRQ (GPIO1) is active LOW when the panel is physically pressed.
   int irq = digitalRead(1);
   // v135: reject railed raw values. The phantom logs showed raw x
@@ -5042,8 +5187,6 @@ static int readTouchConfirmed(int& mx, int& my) {
   // x 200..3700, y 240..3800). Railed samples are not fingers.
   bool railed = p.x < 120 || p.x > 3980 || p.y < 120 || p.y > 3980 ||
                 q.x < 120 || q.x > 3980 || q.y < 120 || q.y > 3980;
-  int x2 = constrain((SCR_W - 1) - (int)gx2, 0, SCR_W - 1);
-  int y2 = constrain((int)gy2, 0, SCR_H - 1);
   if (railed || abs(x2 - x1) > 24 || abs(y2 - y1) > 24) {
     // v136: the phantom contact on the user's unit turned out to
     // be CONTINUOUS (z hovering at the threshold, irq held LOW),
@@ -5224,10 +5367,10 @@ static void btnCycleObject(int dir) {
 }
 
 static void btnViewReset() {
-  // C long - back to the boot view: initial scale
-  // (defaultZoomLevel), selection cleared, centre on the map
-  // centre; a detail or LIST that is open is closed by the
-  // state reset below.
+  // JC543 v21 port: C long - back to the boot view (user
+  // request): initial scale (defaultZoomLevel), selection
+  // cleared, centre on the map centre; a detail or LIST that
+  // is open is closed by the state reset below.
   selected = -1; selAcFlight[0] = 0; selShipMmsi = 0; detailIsAc = false;
   detailOpen = false; listOpen = false;
   zoomLevel = defaultZoomLevel();
@@ -5272,15 +5415,15 @@ static void btnAction(int i, bool isLong) {
     return;
   }
   if (detailOpen) {
-    // A short press closes the detail, nothing else (user
-    // spec); C long resets the whole view.
+    // JC543 v18 port: a short press closes the detail, nothing
+    // else (user spec). JC543 v21 port: C long resets the view.
     if (!isLong) { detailOpen = false; fullRedraw = true; }
     else if (i == 2) btnViewReset();
     return;
   }
   if (i == 0) { if (isLong) btnZoom(-1); else btnTabPress(1); }              // A: FLIGHT
   else if (i == 1) { if (isLong) btnZoom(1); else btnTabPress(2); }          // B: AIS
-  else if (i == 2) { if (isLong) btnViewReset(); else btnTabPress(0); }  // C: APRS / long = initial view reset
+  else if (i == 2) { if (isLong) btnViewReset(); else btnTabPress(0); }  // C: APRS / long = initial view reset (JC543 v21)
   else if (i == 3) { if (isLong) btnDetailToggle(); else btnCycleObject(1); }  // D: long = detail of the selection (JC543 v18)
 }
 
@@ -5320,7 +5463,7 @@ static void buttonsLoop() {
 // ignored while it is up. BOOT 2 s again closes it. S3 v39 (user
 // request): the 5-min idle auto-off is REMOVED - the portal stays
 // up until closed with BOOT (it kept expiring before the phone
-// could get in). Saving or a map remake reboots as before.
+// got in). Saving or a map remake reboots as before.
 static void drawRuntimePortalScreen() {
   tft.fillScreen(TFT_BLACK);
   tft.setFont(&fonts::Font2);
@@ -5341,8 +5484,8 @@ static void drawRuntimePortalScreen() {
 
 static void startRuntimePortal() {
   // S3 v40 (user request): run the portal as our own access point,
-  // exactly like the first-time setup - the LAN-mode portal proved
-  // unreachable from the phone in the field. AP_STA keeps the station connection (and
+  // exactly like the first-time setup - the LAN-mode portal never
+  // reached his phone. AP_STA keeps the station connection (and
   // reception) alive alongside the AP.
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("APRSMap-Setup");
@@ -5412,6 +5555,10 @@ void setup() {
   Serial.printf("tls reserve early: %s (%u bytes)\n",
                 tlsReserve ? "ok" : "FAILED", (unsigned)tlsReserveBytes);
   tft.init();
+#ifdef CYD35
+  tft.setBrightness(255);  // CYD35: backlight GPIO27 is PWM-driven
+                           // (Light_PWM) - force full on at boot
+#endif
 #ifdef LCD35S
   tft.setColorDepth(24);   // S3 v42s: like the ILI9488 build - this
                            // ST7796 also mangles pale mid-tones on the
@@ -5419,23 +5566,39 @@ void setup() {
                            // while 888 pushes are faithful (diag v5/v6:
                            // FILL == PUSH888, uncorrected B1.00 = gray)
 #endif
+#ifndef CYD35
+  tft.setBrightness(64);   // S3 modules: LED/BL = GPIO13 PWM, unified
+                           // (blue since v48s, red since v46/v44t/v34b/
+                           // v31; same 64/255 as the Nightscout builds).
+                           // Wire LED/BL to GPIO13, not 3.3V.
+#endif
   tft.setRotation(1);   // S3: 240x320 portrait-native panel -> landscape
-  // S3: the module LED pin is wired straight to 3.3V (Q1 transistor),
-  // so the backlight is always fully on - no PWM control exists.
+  // S3: the module LED pin is wired to GPIO13 (PWM) - brightness 64/255
+  // at boot. If LED stays on 3.3V, the backlight is simply full-on.
   tft.fillScreen(TFT_BLACK);
   tft.setFont(&fonts::Font2);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setCursor(10, 10);
-#if defined(LCD35S)
-  tft.print("APRS Map Viewer S3 v47s");
+#if defined(CYD_NOTOUCH)
+  tft.print("APRS Map Viewer CYD v3t");
+#elif defined(CYD35)
+  tft.print("APRS Map Viewer CYD v9");
+#elif defined(LCD35S)
+  tft.print("APRS Map Viewer S3 v49s");
 #elif defined(LCD35) && defined(BUTTON_UI)
-  tft.print("APRS Map Viewer S3 v45");
+  tft.print("APRS Map Viewer S3 v47");
+#elif defined(LCD40)
+  tft.print("APRS Map Viewer S3 v45t");
+#elif defined(LCD35) && defined(XIAO_PLUS_FRONT_PINS)
+  tft.print("APRS Map Viewer S3 v47t-xiao");
 #elif defined(LCD35)
-  tft.print("APRS Map Viewer S3 v43t");
+  tft.print("APRS Map Viewer S3 v50t");
 #elif defined(BUTTON_UI)
-  tft.print("APRS Map Viewer S3 v33b");
+  tft.print("APRS Map Viewer S3 v35b");
+#elif defined(PANEL_INVERT)
+  tft.print("APRS Map Viewer S3 v29i");
 #else
-  tft.print("APRS Map Viewer S3 v30");
+  tft.print("APRS Map Viewer S3 v32");
 #endif
   // v77 diagnostic: show WHY the previous boot ended, on the splash
   // itself and on serial. The user saw occasional reboots on station
